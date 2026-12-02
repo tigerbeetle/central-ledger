@@ -114,6 +114,21 @@ export default class PRNG {
     return min + this.intExclusive(range)
   }
 
+  public bigintExclusive(bound: bigint): bigint {
+    assert(bound > 0n)
+
+    // Generate random bytes, enough to cover the bound
+    const bytesNeeded = Math.ceil(bound.toString(2).length / 8)
+    const buf = this.randomBytes(bytesNeeded)
+
+    let value = 0n
+    for (let i = 0; i < bytesNeeded; i++) {
+      value = (value << 8n) | BigInt(buf[i])
+    }
+
+    return value % bound
+  }
+
   public randomBytes(size: number): Buffer {
     const buffer = Buffer.alloc(size)
     for (let i = 0; i < size; i++) {

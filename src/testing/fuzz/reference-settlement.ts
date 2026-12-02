@@ -1,11 +1,12 @@
 import assert from "node:assert"
 import { BalanceSheet } from "../../domain/ledger/shared/reporter"
-import { 
-  AccountCode, 
-  LedgerAccount, 
-  LegacyLedgerAccount, 
-  LegacyLimitItem 
+import {
+  AccountCode,
+  LedgerAccount,
+  LegacyLedgerAccount,
+  LegacyLimitItem
 } from "../../domain/ledger/shared/types"
+import { Account, AccountFlag } from "./reference-shared"
 
 export type OptionsSettlement = {
   // The contiguous date ranges to settle
@@ -51,11 +52,11 @@ class AccountSet {
 
   public toDfspAccountsExtended(): Array<LedgerAccount> {
     const currency = 'USD'
-    const zero = { 
-      creditsPending: 0n, 
-      creditsPosted: 0n, 
-      debitsPending: 0n, 
-      debitsPosted: 0n 
+    const zero = {
+      creditsPending: 0n,
+      creditsPosted: 0n,
+      debitsPending: 0n,
+      debitsPosted: 0n
     }
 
     return [
@@ -64,20 +65,20 @@ class AccountSet {
         code: AccountCode.Deposit,
         currency,
         status: 'ENABLED',
-        creditsPosted: this.deposit.credits,
-        debitsPosted: this.deposit.debits,
-        creditsPending: 0n,
-        debitsPending: 0n,
+        creditsPosted: this.deposit.creditsPosted,
+        debitsPosted: this.deposit.debitsPosted,
+        creditsPending: this.deposit.creditsPending,
+        debitsPending: this.deposit.debitsPending,
       },
       {
         id: 1n,
         code: AccountCode.Unrestricted,
         currency,
         status: 'ENABLED',
-        creditsPosted: this.unrestricted.credits,
-        debitsPosted: this.unrestricted.debits,
-        creditsPending: 0n,
-        debitsPending: 0n,
+        creditsPosted: this.unrestricted.creditsPosted,
+        debitsPosted: this.unrestricted.debitsPosted,
+        creditsPending: this.unrestricted.creditsPending,
+        debitsPending: this.unrestricted.debitsPending,
       },
       { id: 2n, code: AccountCode.Unrestricted_Lock, currency, status: 'ENABLED', ...zero },
       { id: 3n, code: AccountCode.Restricted, currency, status: 'ENABLED', ...zero },
@@ -90,79 +91,10 @@ class AccountSet {
   }
 }
 
-class Account {
-  // For this simple model, we don't need to distinguish between pending and posted.
-  // If we want to add pending withdrawals, we can add this detail in the future.
-  private _debits: bigint = 0n
-  private _credits: bigint = 0n
-  private debitsMustNotExceedCredits: boolean
-  private creditsMustNotExceedDebits: boolean
-
-  constructor(flags: Array<AccountFlag>) {
-    this.debitsMustNotExceedCredits = false
-    this.creditsMustNotExceedDebits = false
-
-    if (flags.includes(AccountFlag.debitsMustNotExceedCredits)) {
-      this.debitsMustNotExceedCredits = true
-    }
-
-    if (flags.includes(AccountFlag.creditsMustNotExceedDebits)) {
-      this.creditsMustNotExceedDebits = true
-    }
-  }
-
-  public debit(amount: bigint): void {
-    const debitsNew = this._debits + amount
-    if (this.debitsMustNotExceedCredits) {
-      if (debitsNew > this._credits) {
-        throw new Error(`debits must not exceed credits. ` + 
-          `debits: ${this._debits}, credits: ${this._credits}, amount: ${amount}, available: ${this.netCredits}.`
-        )
-      }
-    }
-
-    this._debits = debitsNew
-  }
-
-  public credit(amount: bigint): void {
-    const creditsNew = this._credits + amount
-    if (this.creditsMustNotExceedDebits) {
-      if (creditsNew > this._debits) {
-        throw new Error(`credits must not exceed debits. ` +
-          `debits: ${this._debits}, credits: ${this._credits}, amount: ${amount}, available: ${this.netDebits}.`
-        )
-      }
-    }
-
-    this._credits = creditsNew
-  }
-
-  get debits() {
-    return this._debits
-  }
-
-  get netDebits() {
-    return this._debits - this._credits
-  }
-
-  get credits() {
-    return this._credits
-  }
-
-  get netCredits() {
-    return this._credits - this._debits
-  }
-}
-
-enum AccountFlag {
-  creditsMustNotExceedDebits = 'creditsMustNotExceedDebits',
-  debitsMustNotExceedCredits = 'debitsMustNotExceedCredits'
-}
-
 export type Payment = {
-  payer: string, 
-  payee: string, 
-  amount: bigint, 
+  payer: string,
+  payee: string,
+  amount: bigint,
   ts: Date
 }
 
@@ -249,7 +181,7 @@ export default class ReferenceSettlement {
       dfspToScheme[dfsp] = 0n
       schemeToDfsp[dfsp] = 0n
     }
-    
+
     for (const payment of paymentsMatch) {
       // When the dfsp is a Payer, dfsp increases it's obligation to the scheme.
       // When the dfsp is a Payee, the scheme increases it's obligation to the dfsp.
@@ -260,9 +192,9 @@ export default class ReferenceSettlement {
     for (const dfsp of Object.keys(this.dfsps)) {
       const toScheme = dfspToScheme[dfsp]
       const toDfsp = schemeToDfsp[dfsp]
-      
+
       if (toScheme === toDfsp) {
-        netObligations[dfsp] = { direction: 'NONE'}
+        netObligations[dfsp] = { direction: 'NONE' }
         continue
       }
 
@@ -272,7 +204,7 @@ export default class ReferenceSettlement {
       }
 
       if (toDfsp > toScheme) {
-        netObligations[dfsp] = { direction: 'OWED', amount: toDfsp - toScheme  }
+        netObligations[dfsp] = { direction: 'OWED', amount: toDfsp - toScheme }
         continue
       }
     }
@@ -290,7 +222,7 @@ export default class ReferenceSettlement {
     // TODO: make this proper double entry by using a balancing account.
     for (const [dfspId, accounts] of Object.entries(this.dfsps)) {
       const netObligation = netObligations[dfspId]
-      if (netObligation.direction === 'NONE')  continue
+      if (netObligation.direction === 'NONE') continue
 
       if (netObligation.direction === 'OWED') {
         accounts.deposit.debit(netObligation.amount)
@@ -320,21 +252,26 @@ export default class ReferenceSettlement {
   }
 
   /**
-   * Sum of debits must equal sum of credits.
-   */
+     * Sum of debits must equal sum of credits.
+     */
   private checkBalances(): void {
-    let sumDebits = 0n
-    let sumCredits = 0n
+    let sumDebitsPending = 0n
+    let sumCreditsPending = 0n
+    let sumDebitsPosted = 0n
+    let sumCreditsPosted = 0n
 
     Object.values(this.dfsps).forEach(accountSet => {
       const accounts = accountSet.getAccounts()
       accounts.forEach(account => {
-        sumDebits += account.debits
-        sumCredits += account.credits
+        sumDebitsPending += account.debitsPending
+        sumCreditsPending += account.creditsPending
+        sumDebitsPosted += account.debitsPosted
+        sumCreditsPosted += account.creditsPosted
       })
     })
 
-    assert.equal(sumDebits, sumCredits)
+    assert.equal(sumDebitsPosted, sumCreditsPosted)
+    assert.equal(sumDebitsPending, sumCreditsPending)
   }
 
   /**
@@ -358,7 +295,7 @@ export default class ReferenceSettlement {
       netDebitCaps,
       dfspAccountsExtended,
       currencyConfigs: [{
-        currency: 'USD', 
+        currency: 'USD',
         assetScale: 2,
         idOperation: 101,
         idControl: 102,

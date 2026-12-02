@@ -514,3 +514,8 @@ export function sanitizeTestName(name: string): string {
   return name.replaceAll(' ', '_')
     .replaceAll('/', '_')
 }
+
+
+export function minBigint(a: bigint, b: bigint): bigint {
+  return a < b ? a : b
+}
