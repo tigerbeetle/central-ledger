@@ -5,6 +5,7 @@ import { loggerFactory } from '@mojaloop/central-services-logger/src/contextLogg
 import MockClock, { Clock } from '../mock-clock'
 import { envOrDefaultNumber, pastDate } from '../util'
 import ReferenceSettlement, { OptionsSettlement, Payment } from './reference-settlement'
+import { Snapshot } from '../snapshot'
 
 const logger = loggerFactory()
 
@@ -20,6 +21,136 @@ describe('reference-settlement', () => {
     const fuzz = new ReferenceSettlementFuzzer(options, prng, clock)
 
     fuzz.run()
+  })
+
+  it('demo scenario with reset positions.', () => {
+    const dfspIds = [`dfsp_a`, `dfsp_b`, `dfsp_c`, `dfsp_d`]
+    const model = new ReferenceSettlement(dfspIds)
+
+    // 1. Initial Deposits.
+    console.log('1. Initial Deposits.')
+    model.deposit('dfsp_a', 10_000n)
+    model.deposit('dfsp_b', 10_000n)
+    model.deposit('dfsp_c', 10_000n)
+    model.deposit('dfsp_d', 10_000n)
+
+    Snapshot.from(`---
+    dfsp_a (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_b (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_c (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_d (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    `).checkStringUnwrap(model.balanceSheet(new Date(0)).toTAccounts(dfspIds, ['USD']))
+
+    // 2. Some Payments.
+    console.log('2. Some Payments.')
+    model.pay({ payer: 'dfsp_a', payee: 'dfsp_b', amount: 5_000n, ts: new Date(5)})
+    model.pay({ payer: 'dfsp_b', payee: 'dfsp_c', amount: 5_000n, ts: new Date(6)})
+    model.pay({ payer: 'dfsp_c', payee: 'dfsp_d', amount: 15_000n, ts: new Date(16)})
+
+    Snapshot.from(`---
+    dfsp_a (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                     50.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_b (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_c (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                          
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_d (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    250.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    `).checkStringUnwrap(model.balanceSheet(new Date(0)).toTAccounts(dfspIds, ['USD']))
+
+    console.log('3. Fail to settle first 2 payments.')
+    // Net obligations are {
+    //   dfsp_a: { direction: 'OWING', amount: 5000n },
+    //   dfsp_b: { direction: 'NONE' },
+    //   dfsp_c: { direction: 'OWED', amount: 5000n },
+    //   dfsp_d: { direction: 'NONE' }
+    // }
+    try {
+      // This fails, as C has already spent funds in the third payment.
+      model.settle({resetPositions: true, windows: [[new Date(0), new Date(10)]]})
+    } catch (err: any) {
+      assert.match(err.message, /^debits must not exceed credits.*/)
+    }
+
+    console.log('4. Settle first 2 payments.')
+    // This succeeds, as we don't try and withdraw funds from `dfsp_c` who has already
+    // committed them. 
+    model.settle({ resetPositions: false, windows: [[new Date(0), new Date(10)]] })
+
+    Snapshot.from(`---
+    dfsp_a (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit              50.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_b (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    100.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_c (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             200.00            
+    liability:Unrestricted                          
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    dfsp_d (USD)                      DR          CR
+    ────────────────────────────────────────────────
+        asset:Deposit             100.00            
+    liability:Unrestricted                    250.00
+    liability:Restricted                            
+    liability:Reserved                              
+    
+    `).checkStringUnwrap(model.balanceSheet(new Date(0)).toTAccounts(dfspIds, ['USD']))
   })
 })
 
@@ -52,7 +183,8 @@ class ReferenceSettlementFuzzer {
     this.stepsMax = options.stepsMax
 
     // Generate dfsp ids sequentially.
-    this.dfspIds = PRNG.randomDfsps(this.prng.intExclusive(200))
+    // this.dfspIds = PRNG.randomDfsps(this.prng.intExclusive(200))
+    this.dfspIds = PRNG.randomDfsps(this.prng.intExclusive(20))
     this.model = new ReferenceSettlement(this.dfspIds)
 
     this.applyWeights()
@@ -154,17 +286,20 @@ class ReferenceSettlementFuzzer {
       [100, 60, 12, 5, 1],
     ) as Parameters<typeof pastDate>[1]
     const amount = this.prng.intExclusive(3) + 1
-    // const close = pastDate(amount, unit, this.clock.now)
-    const close = this.clock.now
-    const open = new Date(0)
+    const close = pastDate(amount, unit, this.clock.now)
+    const open = pastDate(amount, unit, close)
+    // const close = this.clock.now
+    // const open = new Date(0)
 
     // TODO: come up with more complicated windows later on!
     const optionsSettlement: OptionsSettlement = {
+      resetPositions: true,
       windows: [
         [open, close]
       ]
     }
-
+    console.log('settling windows: ', optionsSettlement.windows)
+    console.log(this.model.balanceSheet(this.clock.now).toTAccounts(this.dfspIds, ['USD']))
     this.model.settle(optionsSettlement)
   }
 

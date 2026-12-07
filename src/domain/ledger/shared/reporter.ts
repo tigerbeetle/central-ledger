@@ -226,7 +226,7 @@ export class BalanceSheet {
   }
 
   public toTAccounts(dfsps: Array<string>, currencies: Array<string>): string {
-    let builder = ''
+    let builder = '---\n'
 
     for (const currency of currencies) {
       const currencyBalance = this.currencyBalances.find(balance => balance.currency === currency)

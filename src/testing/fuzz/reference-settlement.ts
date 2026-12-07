@@ -9,6 +9,7 @@ import {
 import { Account, AccountFlag } from "./reference-shared"
 
 export type OptionsSettlement = {
+  resetPositions: boolean,
   // The contiguous date ranges to settle
   windows: Array<[Date, Date]>
 }
@@ -157,88 +158,102 @@ export default class ReferenceSettlement {
 
   public settle(options: OptionsSettlement): void {
     assert(options)
+    assert(typeof options.resetPositions === 'boolean')
     assert(options.windows.length === 1, 'Only single window is currently supported.')
     const [start, end] = options.windows[0]
 
     const paymentsMatch = []
     const paymentsUnmatch = []
-    for (const payment of this.paymentsUnsettled) {
-      if (payment.ts >= start && payment.ts <= end) {
-        paymentsMatch.push(payment)
-      } else {
-        paymentsUnmatch.push(payment)
+
+    try {
+      for (const payment of this.paymentsUnsettled) {
+        if (payment.ts >= start && payment.ts <= end) {
+          paymentsMatch.push(payment)
+        } else {
+          paymentsUnmatch.push(payment)
+        }
       }
+      this.paymentsUnsettled = paymentsUnmatch
+
+      if (paymentsMatch.length === 0) return
+
+      // For each dfsp pair, sum up the obligations.
+      const dfspToScheme: Record<string, bigint> = {}
+      const schemeToDfsp: Record<string, bigint> = {}
+      const netObligations: Record<string, NetObligation> = {}
+      for (const dfsp of Object.keys(this.dfsps)) {
+        dfspToScheme[dfsp] = 0n
+        schemeToDfsp[dfsp] = 0n
+      }
+
+      for (const payment of paymentsMatch) {
+        // When the dfsp is a Payer, dfsp increases it's obligation to the scheme.
+        // When the dfsp is a Payee, the scheme increases it's obligation to the dfsp.
+        dfspToScheme[payment.payer] = dfspToScheme[payment.payer] + payment.amount
+        schemeToDfsp[payment.payee] = schemeToDfsp[payment.payee] + payment.amount
+      }
+
+      for (const dfsp of Object.keys(this.dfsps)) {
+        const toScheme = dfspToScheme[dfsp]
+        const toDfsp = schemeToDfsp[dfsp]
+
+        if (toScheme === toDfsp) {
+          netObligations[dfsp] = { direction: 'NONE' }
+          continue
+        }
+
+        if (toScheme > toDfsp) {
+          netObligations[dfsp] = { direction: 'OWING', amount: toScheme - toDfsp }
+          continue
+        }
+
+        if (toDfsp > toScheme) {
+          netObligations[dfsp] = { direction: 'OWED', amount: toDfsp - toScheme }
+          continue
+        }
+      }
+
+      const sum = Object.values(netObligations).reduce((acc, curr) => {
+        if (curr.direction === 'NONE') return acc
+        if (curr.direction === 'OWED') return acc - curr.amount
+        if (curr.direction === 'OWING') return acc + curr.amount
+
+        return acc
+      }, 0n)
+      assert.equal(sum, 0n, 'Expected net movements to sum to zero.')
+
+      console.log('obligations are', netObligations)
+
+      // Now run the settlement.
+      // TODO: make this proper double entry by using a balancing account.
+      for (const [dfspId, accounts] of Object.entries(this.dfsps)) {
+        const netObligation = netObligations[dfspId]
+        if (netObligation.direction === 'NONE') continue
+
+        if (netObligation.direction === 'OWED') {
+          accounts.deposit.debit(netObligation.amount)
+          if (options.resetPositions) {
+            // Now withdraw to reset the position.
+            accounts.unrestricted.debit(netObligation.amount)
+            accounts.deposit.credit(netObligation.amount)
+          }
+        }
+        if (netObligation.direction === 'OWING') {
+          accounts.deposit.credit(netObligation.amount)
+          if (options.resetPositions) {
+            // Now deposit to reset the position.
+            accounts.deposit.debit(netObligation.amount)
+            accounts.unrestricted.credit(netObligation.amount)
+          }
+        }
+      }
+
+      this.checkBalances()
+    } catch (err) {
+      // Put them back for later settlement.
+      this.paymentsUnsettled.push(...paymentsMatch)
+      throw err
     }
-    this.paymentsUnsettled = paymentsUnmatch
-
-    if (paymentsMatch.length === 0) return
-
-    // For each dfsp pair, sum up the obligations.
-    const dfspToScheme: Record<string, bigint> = {}
-    const schemeToDfsp: Record<string, bigint> = {}
-    const netObligations: Record<string, NetObligation> = {}
-    for (const dfsp of Object.keys(this.dfsps)) {
-      dfspToScheme[dfsp] = 0n
-      schemeToDfsp[dfsp] = 0n
-    }
-
-    for (const payment of paymentsMatch) {
-      // When the dfsp is a Payer, dfsp increases it's obligation to the scheme.
-      // When the dfsp is a Payee, the scheme increases it's obligation to the dfsp.
-      dfspToScheme[payment.payer] = dfspToScheme[payment.payer] + payment.amount
-      schemeToDfsp[payment.payee] = schemeToDfsp[payment.payee] + payment.amount
-    }
-
-    for (const dfsp of Object.keys(this.dfsps)) {
-      const toScheme = dfspToScheme[dfsp]
-      const toDfsp = schemeToDfsp[dfsp]
-
-      if (toScheme === toDfsp) {
-        netObligations[dfsp] = { direction: 'NONE' }
-        continue
-      }
-
-      if (toScheme > toDfsp) {
-        netObligations[dfsp] = { direction: 'OWING', amount: toScheme - toDfsp }
-        continue
-      }
-
-      if (toDfsp > toScheme) {
-        netObligations[dfsp] = { direction: 'OWED', amount: toDfsp - toScheme }
-        continue
-      }
-    }
-
-    const sum = Object.values(netObligations).reduce((acc, curr) => {
-      if (curr.direction === 'NONE') return acc
-      if (curr.direction === 'OWED') return acc - curr.amount
-      if (curr.direction === 'OWING') return acc + curr.amount
-
-      return acc
-    }, 0n)
-    assert.equal(sum, 0n, 'Expected net movements to sum to zero.')
-
-    // Now run the settlement.
-    // TODO: make this proper double entry by using a balancing account.
-    for (const [dfspId, accounts] of Object.entries(this.dfsps)) {
-      const netObligation = netObligations[dfspId]
-      if (netObligation.direction === 'NONE') continue
-
-      if (netObligation.direction === 'OWED') {
-        accounts.deposit.debit(netObligation.amount)
-        // Now withdraw to reset the position.
-        accounts.unrestricted.debit(netObligation.amount)
-        accounts.deposit.credit(netObligation.amount)
-      }
-      if (netObligation.direction === 'OWING') {
-        accounts.deposit.credit(netObligation.amount)
-        // Now deposit to reset the position.
-        accounts.deposit.debit(netObligation.amount)
-        accounts.unrestricted.credit(netObligation.amount)
-      }
-    }
-
-    this.checkBalances()
   }
 
   public getBalance(dfspId: string): AccountSet {
